@@ -1,0 +1,185 @@
+name: Two-stage CI receipt lab
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+env:
+  LAB_OWNER: ${{ github.repository_owner }}
+  LAB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+jobs:
+  request:
+    name: Requested CI
+    if: >-
+      github.event_name == 'issue_comment'
+      && github.event.issue.pull_request != null
+      && github.event.issue.title == 'Lab: two-stage CI receipt handoff'
+      && github.event.comment.body == '/ci run'
+      && github.event.comment.user.login == github.repository_owner
+      && github.repository == 'Zi-Yi-Ming/sr-pr-gate-lab'
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    concurrency:
+      group: lab-6383-request-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B reuse_ci_lab.py stage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: 6383-approval-${{ steps.snapshot.outputs.run }}-a${{ steps.snapshot.outputs.attempt }}
+          path: out/approval/data.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.snapshot.outputs.has_handoff == 'true'
+        continue-on-error: true
+        with:
+          name: 6383-handoff-${{ steps.snapshot.outputs.run }}-a${{ steps.snapshot.outputs.attempt }}
+          path: out/handoff/data.json
+          if-no-files-found: error
+          retention-days: 7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B reuse_ci_lab.py rerun
+
+  plan:
+    name: Resolve Contracts
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.head.ref == 'lab/6383-ci-receipts-pr'
+      && github.event.pull_request.title == 'Lab: two-stage CI receipt handoff'
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      approved: ${{ steps.plan.outputs.approved }}
+      core: ${{ steps.plan.outputs.core }}
+      cli: ${{ steps.plan.outputs.cli }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B reuse_ci_lab.py plan
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: 6383-plan-a${{ github.run_attempt }}
+          path: out/plan/data.json
+          if-no-files-found: error
+          retention-days: 7
+
+  core:
+    name: Router Contracts
+    needs: plan
+    if: needs.plan.outputs.core == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: go test -v ci_receipt_fixtures/router_test.go
+      - run: python3 -B reuse_ci_lab.py receipt core
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: 6383-core-a${{ github.run_attempt }}
+          path: out/core/data.json
+          if-no-files-found: error
+          retention-days: 7
+
+  cli:
+    name: CLI Unit Tests
+    needs: plan
+    if: needs.plan.outputs.cli == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s ci_receipt_fixtures -p test_cli.py -v
+      - run: python3 -B reuse_ci_lab.py receipt cli-unit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: 6383-cli-unit-a${{ github.run_attempt }}
+          path: out/cli-unit/data.json
+          if-no-files-found: error
+          retention-days: 7
+
+  heavy:
+    name: Approved heavy check
+    needs: plan
+    if: needs.plan.outputs.approved == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate the approved revision
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" == 4 ]]; then
+            echo "Intentional failure of the authorized lab check"
+            exit 1
+          fi
+          echo "Authorized lab check passed"
+
+  gate:
+    name: PR Gate
+    needs: [plan, core, cli, heavy]
+    if: >-
+      always() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.head.ref == 'lab/6383-ci-receipts-pr'
+      && github.event.pull_request.title == 'Lab: two-stage CI receipt handoff'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the current attempt's required results
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          REUSED_CORE: ${{ needs.plan.outputs.core }}
+          REUSED_CLI: ${{ needs.plan.outputs.cli }}
+          CORE_RESULT: ${{ needs.core.result }}
+          CLI_RESULT: ${{ needs.cli.result }}
+          HEAVY_RESULT: ${{ needs.heavy.result }}
+        run: |
+          test "$PLAN_RESULT" = success
+          python3 -B - <<'PY'
+          import os
+          from reuse_ci_lab import gate_verdict
+
+          reused = [
+              contract
+              for contract, key in [("core", "REUSED_CORE"), ("cli-unit", "REUSED_CLI")]
+              if os.environ[key] == "true"
+          ]
+          result = gate_verdict(
+              reused, os.environ["CORE_RESULT"], os.environ["CLI_RESULT"], os.environ["HEAVY_RESULT"]
+          )
+          print("Waiting for /ci run" if result == "waiting" else result)
+          raise SystemExit(result != "success")
+          PY
